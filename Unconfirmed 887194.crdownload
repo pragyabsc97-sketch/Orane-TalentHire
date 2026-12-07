@@ -1,0 +1,373 @@
+# Orane TalentHire - simulated recruit-to-hire prototype (inspired by SAP SuccessFactors Recruiting)
+# Synthetic data only. This is NOT SAP software. Data resets when the page is reloaded.
+
+import copy
+import re
+from datetime import date, datetime
+
+import gradio as gr
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import pandas as pd
+
+STAGES = ["Applied", "Screening", "Interview", "Offer", "Hired"]
+SOURCES = ["Campus", "Referral", "Job Board", "Career Site"]
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+# ---------------- Synthetic data: 5 requisitions + 19 candidates = 24 records ----------------
+def seed_data():
+    reqs = [
+        # id, title, department, location, openings, manager, status
+        ("REQ-001", "Admissions Counsellor", "Admissions", "Dehradun", 2, "Manager A", "Open"),
+        ("REQ-002", "Digital Marketing Executive", "Marketing", "Dehradun", 1, "Manager B", "Open"),
+        ("REQ-003", "HR Executive", "Human Resources", "Chandigarh", 1, "Manager C", "Open"),
+        ("REQ-004", "Soft Skills Trainer", "Training", "Delhi", 2, "Manager D", "Open"),
+        ("REQ-005", "Accounts Assistant", "Finance", "Dehradun", 1, "Manager E", "Pending approval"),
+    ]
+    keys = ["id", "title", "department", "location", "openings", "manager", "status"]
+    requisitions = [dict(zip(keys, r)) for r in reqs]
+
+    rows = [
+        # requisition, source, stage, furthest stage reached, score, ctc
+        ("REQ-001", "Referral", "Hired", "Hired", 5, 3.6),
+        ("REQ-001", "Job Board", "Applied", "Applied", None, None),
+        ("REQ-001", "Job Board", "Rejected", "Applied", None, None),
+        ("REQ-001", "Career Site", "Applied", "Applied", None, None),
+        ("REQ-002", "Campus", "Offer", "Offer", 4, 4.2),
+        ("REQ-002", "Job Board", "Interview", "Interview", None, None),
+        ("REQ-002", "Career Site", "Screening", "Screening", None, None),
+        ("REQ-002", "Referral", "Interview", "Interview", 4, None),
+        ("REQ-002", "Job Board", "Rejected", "Screening", None, None),
+        ("REQ-003", "Campus", "Hired", "Hired", 4, 3.8),
+        ("REQ-003", "Referral", "Rejected", "Interview", 2, None),
+        ("REQ-003", "Job Board", "Rejected", "Applied", None, None),
+        ("REQ-003", "Career Site", "Rejected", "Screening", None, None),
+        ("REQ-004", "Campus", "Interview", "Interview", 3, None),
+        ("REQ-004", "Referral", "Screening", "Screening", None, None),
+        ("REQ-004", "Job Board", "Applied", "Applied", None, None),
+        ("REQ-004", "Career Site", "Interview", "Interview", None, None),
+        ("REQ-004", "Campus", "Applied", "Applied", None, None),
+        ("REQ-004", "Job Board", "Screening", "Screening", None, None),
+    ]
+    candidates = []
+    for i, (req, source, stage, reached, score, ctc) in enumerate(rows, start=1):
+        candidates.append({
+            "id": f"CAN-{i:03d}", "name": f"Candidate {i:02d}",
+            "email": f"candidate{i:02d}@example.com", "phone": f"90000000{i:02d}",
+            "source": source, "req": req, "stage": stage, "reached": reached,
+            "interview_date": "2026-11-20" if score else "",
+            "interviewer": "Interviewer 1" if score else "",
+            "score": score, "ctc": ctc,
+        })
+    # REQ-003 has one opening and one hire, so it is already closed
+    requisitions[2]["status"] = "Closed"
+    return {"reqs": requisitions, "cands": candidates}
+
+
+# ---------------- Business rules ----------------
+def find(items, item_id):
+    return next((x for x in items if x["id"] == item_id), None)
+
+
+def filled(db, req_id):
+    return sum(c["req"] == req_id and c["stage"] == "Hired" for c in db["cands"])
+
+
+def add_requisition(db, title, department, location, openings, manager):
+    if not all(str(v or "").strip() for v in (title, department, location, manager)):
+        return "❌ All fields are mandatory."
+    if openings is None or openings < 1 or openings != int(openings):
+        return "❌ Openings must be a whole number, 1 or more."
+    new_id = f"REQ-{len(db['reqs']) + 1:03d}"
+    db["reqs"].append({"id": new_id, "title": title.strip(), "department": department.strip(),
+                       "location": location.strip(), "openings": int(openings),
+                       "manager": manager.strip(), "status": "Pending approval"})
+    return f"✅ {new_id} created. Status: Pending approval."
+
+
+def approve_requisition(db, req_id):
+    req = find(db["reqs"], req_id)
+    if not req:
+        return "❌ Select a requisition."
+    if req["status"] != "Pending approval":
+        return f"❌ {req_id} is already {req['status']}."
+    req["status"] = "Open"
+    return f"✅ {req_id} approved and now Open."
+
+
+def add_candidate(db, name, email, phone, source, req_id):
+    name, email, phone = (str(v or "").strip() for v in (name, email, phone))
+    if not (name and email and phone and source and req_id):
+        return "❌ All fields are mandatory."
+    if not EMAIL_RE.match(email):
+        return "❌ Enter a valid e-mail address."
+    if any(c["email"].lower() == email.lower() for c in db["cands"]):
+        return "❌ Duplicate: this e-mail is already registered."
+    req = find(db["reqs"], req_id)
+    if not req or req["status"] != "Open":
+        return "❌ Candidates can only be added to an Open requisition."
+    new_id = f"CAN-{len(db['cands']) + 1:03d}"
+    db["cands"].append({"id": new_id, "name": name, "email": email, "phone": phone,
+                        "source": source, "req": req_id, "stage": "Applied", "reached": "Applied",
+                        "interview_date": "", "interviewer": "", "score": None, "ctc": None})
+    return f"✅ {new_id} registered at stage Applied."
+
+
+def advance(db, cand_id):
+    c = find(db["cands"], cand_id)
+    if not c:
+        return "❌ Select a candidate."
+    if c["stage"] in ("Hired", "Rejected"):
+        return f"❌ {cand_id} is already {c['stage']}."
+    if c["stage"] == "Offer":
+        return "❌ Use the Offers tab to accept or decline."
+    if c["stage"] == "Interview" and not c["score"]:
+        return "❌ Score gate: record an interview score before moving to Offer."
+    c["stage"] = c["reached"] = STAGES[STAGES.index(c["stage"]) + 1]
+    return f"✅ {cand_id} moved to {c['stage']}."
+
+
+def reject(db, cand_id):
+    c = find(db["cands"], cand_id)
+    if not c:
+        return "❌ Select a candidate."
+    if c["stage"] in ("Hired", "Rejected"):
+        return f"❌ {cand_id} is already {c['stage']}."
+    c["stage"] = "Rejected"
+    return f"✅ {cand_id} rejected."
+
+
+def save_interview(db, cand_id, when, interviewer, score):
+    c = find(db["cands"], cand_id)
+    if not c or c["stage"] != "Interview":
+        return "❌ Select a candidate who is at the Interview stage."
+    try:
+        datetime.strptime(str(when).strip(), "%Y-%m-%d")
+    except ValueError:
+        return "❌ Enter the date as YYYY-MM-DD."
+    if not str(interviewer or "").strip():
+        return "❌ Interviewer is mandatory."
+    if score not in (1, 2, 3, 4, 5):
+        return "❌ Score must be 1 to 5."
+    c.update(interview_date=str(when).strip(), interviewer=interviewer.strip(), score=int(score))
+    return f"✅ Interview saved for {cand_id} (score {int(score)}/5)."
+
+
+def save_offer(db, cand_id, ctc):
+    c = find(db["cands"], cand_id)
+    if not c or c["stage"] != "Offer":
+        return "❌ Select a candidate who is at the Offer stage."
+    if ctc is None or ctc <= 0:
+        return "❌ Enter a CTC greater than 0."
+    c["ctc"] = float(ctc)
+    return f"✅ Offer of Rs. {ctc} LPA recorded for {cand_id}."
+
+
+def accept_offer(db, cand_id):
+    c = find(db["cands"], cand_id)
+    if not c or c["stage"] != "Offer":
+        return "❌ Select a candidate who is at the Offer stage."
+    if not c["ctc"]:
+        return "❌ Record the CTC before accepting."
+    req = find(db["reqs"], c["req"])
+    if req["status"] != "Open" or filled(db, req["id"]) >= req["openings"]:
+        return "❌ No vacancy left on this requisition."
+    c["stage"] = c["reached"] = "Hired"
+    count = filled(db, req["id"])
+    if count >= req["openings"]:
+        req["status"] = "Closed"
+    return f"✅ {cand_id} hired. {req['id']}: {count}/{req['openings']} filled ({req['status']})."
+
+
+def decline_offer(db, cand_id):
+    c = find(db["cands"], cand_id)
+    if not c or c["stage"] != "Offer":
+        return "❌ Select a candidate who is at the Offer stage."
+    c["stage"] = "Rejected"
+    return f"✅ Offer declined. {cand_id} closed."
+
+
+# ---------------- Screens and reports ----------------
+def kpis(db):
+    return (f"### Open requisitions: {sum(r['status'] == 'Open' for r in db['reqs'])} &nbsp;|&nbsp; "
+            f"Pending approvals: {sum(r['status'] == 'Pending approval' for r in db['reqs'])} &nbsp;|&nbsp; "
+            f"Candidates: {len(db['cands'])} &nbsp;|&nbsp; "
+            f"Hires: {sum(c['stage'] == 'Hired' for c in db['cands'])}")
+
+
+def req_table(db):
+    return pd.DataFrame([{
+        "ID": r["id"], "Title": r["title"], "Department": r["department"], "Location": r["location"],
+        "Manager": r["manager"], "Openings": r["openings"], "Filled": filled(db, r["id"]),
+        "Status": r["status"]} for r in db["reqs"]])
+
+
+def cand_table(db):
+    return pd.DataFrame([{
+        "ID": c["id"], "Name": c["name"], "E-mail": c["email"], "Requisition": c["req"],
+        "Source": c["source"], "Stage": c["stage"], "Interview": c["interview_date"],
+        "Score": c["score"] or "", "CTC (LPA)": c["ctc"] or ""} for c in db["cands"]])
+
+
+def board(db):
+    cols = {s: [f"{c['name']} ({c['req']})" for c in db["cands"] if c["stage"] == s] for s in STAGES}
+    height = max(1, max(len(v) for v in cols.values()))
+    return pd.DataFrame({s: v + [""] * (height - len(v)) for s, v in cols.items()})
+
+
+def funnel_plot(db, req_filter):
+    pool = [c for c in db["cands"] if req_filter in (None, "All", c["req"])]
+    counts = [sum(STAGES.index(c["reached"]) >= i for c in pool) for i in range(len(STAGES))]
+    fig, ax = plt.subplots(figsize=(8, 4))
+    bars = ax.barh(STAGES, counts, color="#0a6ed1")
+    ax.bar_label(bars, padding=3)
+    ax.invert_yaxis()
+    ax.set_title(f"Recruitment funnel - {req_filter or 'All'}")
+    ax.set_xlabel("Candidates who reached the stage")
+    fig.tight_layout()
+    plt.close(fig)
+    return fig
+
+
+def source_table(db):
+    out = []
+    for s in SOURCES:
+        pool = [c for c in db["cands"] if c["source"] == s]
+        hires = sum(c["stage"] == "Hired" for c in pool)
+        out.append({"Source": s, "Applicants": len(pool), "Hires": hires,
+                    "Hire rate %": round(100 * hires / len(pool), 1) if pool else 0.0})
+    return pd.DataFrame(out)
+
+
+# ---------------- Test cases (run on a fresh copy, so your demo data is not touched) ----------------
+def run_tests():
+    results = []
+
+    def record(tc, scenario, expected, message, passed):
+        results.append({"Test": tc, "Scenario": scenario, "Expected": expected,
+                        "Actual": message, "Result": "PASS" if passed else "FAIL"})
+
+    db = seed_data()
+    before = len(db["cands"])
+    msg = add_candidate(db, "Test User", "candidate01@example.com", "9999999999", "Campus", "REQ-001")
+    record("TC-1", "Register a duplicate e-mail", "Blocked", msg, len(db["cands"]) == before)
+
+    db = seed_data()
+    msg = advance(db, "CAN-006")
+    record("TC-2", "Move to Offer without a score", "Blocked", msg,
+           find(db["cands"], "CAN-006")["stage"] == "Interview")
+
+    db = seed_data()
+    msg = accept_offer(db, "CAN-005")
+    record("TC-3", "Accept offer for the last opening", "Hired and requisition Closed", msg,
+           find(db["cands"], "CAN-005")["stage"] == "Hired" and find(db["reqs"], "REQ-002")["status"] == "Closed")
+    return pd.DataFrame(results)
+
+
+# ---------------- User interface ----------------
+with gr.Blocks(title="Orane TalentHire") as demo:
+    state = gr.State(seed_data())
+    gr.Markdown("# Orane TalentHire\nSimulated prototype inspired by SAP SuccessFactors Recruiting. "
+                "Synthetic data only; not SAP software.")
+    message = gr.Textbox(label="System message", interactive=False)
+
+    with gr.Tab("Dashboard"):
+        kpi = gr.Markdown()
+        fill = gr.Dataframe(label="Requisition fill status", interactive=False)
+
+    with gr.Tab("Requisitions"):
+        with gr.Row():
+            r_title = gr.Textbox(label="Job title")
+            r_dept = gr.Textbox(label="Department")
+            r_loc = gr.Textbox(label="Location")
+        with gr.Row():
+            r_open = gr.Number(label="Openings", value=1, precision=None)
+            r_mgr = gr.Textbox(label="Hiring manager")
+        r_add = gr.Button("Submit for approval", variant="primary")
+        with gr.Row():
+            r_pick = gr.Dropdown(label="Requisition awaiting approval", choices=[])
+            r_ok = gr.Button("Approve")
+
+    with gr.Tab("Candidates"):
+        with gr.Row():
+            c_name = gr.Textbox(label="Name")
+            c_email = gr.Textbox(label="E-mail")
+            c_phone = gr.Textbox(label="Phone")
+        with gr.Row():
+            c_source = gr.Dropdown(SOURCES, label="Source", value=None)
+            c_req = gr.Dropdown(label="Open requisition", choices=[])
+        c_add = gr.Button("Register candidate", variant="primary")
+        c_view = gr.Dataframe(label="All candidates", interactive=False)
+
+    with gr.Tab("Pipeline"):
+        with gr.Row():
+            p_pick = gr.Dropdown(label="Candidate", choices=[])
+            p_next = gr.Button("Advance", variant="primary")
+            p_rej = gr.Button("Reject")
+        p_board = gr.Dataframe(label="Pipeline board", interactive=False)
+
+    with gr.Tab("Interviews"):
+        i_pick = gr.Dropdown(label="Candidate at Interview stage", choices=[])
+        with gr.Row():
+            i_date = gr.Textbox(label="Date (YYYY-MM-DD)", value=str(date.today()))
+            i_by = gr.Textbox(label="Interviewer")
+            i_score = gr.Radio([1, 2, 3, 4, 5], label="Score")
+        i_save = gr.Button("Save evaluation", variant="primary")
+
+    with gr.Tab("Offers"):
+        o_pick = gr.Dropdown(label="Candidate at Offer stage", choices=[])
+        o_ctc = gr.Number(label="CTC (Rs. LPA)")
+        with gr.Row():
+            o_save = gr.Button("Record offer", variant="primary")
+            o_yes = gr.Button("Accept offer")
+            o_no = gr.Button("Decline offer")
+
+    with gr.Tab("Reports"):
+        f_req = gr.Dropdown(label="Filter funnel by requisition", choices=["All"], value="All")
+        f_plot = gr.Plot(label="Report 1: Recruitment funnel")
+        s_view = gr.Dataframe(label="Report 2: Source effectiveness", interactive=False)
+
+    with gr.Tab("Test cases"):
+        t_run = gr.Button("Run 3 test cases", variant="primary")
+        t_view = gr.Dataframe(interactive=False, wrap=True)
+
+    def refresh(db, req_filter):
+        def drop(items, label):
+            return gr.update(choices=[(f"{x['id']} - {x[label]}", x["id"]) for x in items], value=None)
+
+        return [
+            kpis(db), req_table(db), cand_table(db), board(db),
+            funnel_plot(db, req_filter), source_table(db),
+            drop([r for r in db["reqs"] if r["status"] == "Pending approval"], "title"),
+            drop([r for r in db["reqs"] if r["status"] == "Open"], "title"),
+            drop([c for c in db["cands"] if c["stage"] not in ("Hired", "Rejected")], "name"),
+            drop([c for c in db["cands"] if c["stage"] == "Interview"], "name"),
+            drop([c for c in db["cands"] if c["stage"] == "Offer"], "name"),
+            gr.update(choices=["All"] + [r["id"] for r in db["reqs"]], value=req_filter),
+        ]
+
+    views = [kpi, fill, c_view, p_board, f_plot, s_view, r_pick, c_req, p_pick, i_pick, o_pick, f_req]
+
+    def wire(button, action, inputs):
+        def handler(db, *args):
+            return db, action(db, *args)
+
+        button.click(handler, [state] + inputs, [state, message]).then(refresh, [state, f_req], views)
+
+    wire(r_add, add_requisition, [r_title, r_dept, r_loc, r_open, r_mgr])
+    wire(r_ok, approve_requisition, [r_pick])
+    wire(c_add, add_candidate, [c_name, c_email, c_phone, c_source, c_req])
+    wire(p_next, advance, [p_pick])
+    wire(p_rej, reject, [p_pick])
+    wire(i_save, save_interview, [i_pick, i_date, i_by, i_score])
+    wire(o_save, save_offer, [o_pick, o_ctc])
+    wire(o_yes, accept_offer, [o_pick])
+    wire(o_no, decline_offer, [o_pick])
+    f_req.input(funnel_plot, [state, f_req], f_plot)
+    t_run.click(run_tests, None, t_view)
+    demo.load(refresh, [state, f_req], views)
+
+if __name__ == "__main__":
+    demo.launch(share=True)
